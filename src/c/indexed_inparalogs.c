@@ -4,9 +4,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <limits.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+#define OUTPUT_BUFFER_SIZE (16 * 1024 * 1024)
 
 typedef struct {
   uint32_t query_id;
@@ -20,15 +28,28 @@ typedef struct {
 } SimilarityRecordBin;
 
 typedef struct {
-  uint32_t record_index;
+  uint64_t record_index;
 } RecordRef;
 
 typedef struct {
+  uint64_t start;
+  uint64_t end;
+} QueryRangeBin;
+
+typedef struct {
   uint32_t query_id;
-  uint32_t start;
-  uint32_t end;
-  uint32_t best_inter_record_index;
+  size_t start;
+  size_t end;
+  uint64_t best_inter_record_index;
 } QueryGroup;
+
+typedef struct {
+  uint32_t query_id;
+  uint32_t reserved;
+  uint64_t start;
+  uint64_t end;
+  uint64_t best_inter_record_index;
+} QueryGroupBin;
 
 typedef struct {
   uint32_t seq_a;
@@ -39,21 +60,34 @@ typedef struct {
 } InparalogEdge;
 
 typedef struct {
+  uint32_t seq_a;
+  uint32_t seq_b;
+} PairEdgeBin;
+
+typedef struct {
   SimilarityRecordBin *items;
   size_t len;
   size_t cap;
+  bool mapped;
 } RecordVec;
 
 typedef struct {
   RecordRef *items;
   size_t len;
   size_t cap;
+  bool mapped;
 } RefVec;
+
+typedef struct {
+  size_t start;
+  size_t end;
+} QueryRange;
 
 typedef struct {
   QueryGroup *items;
   size_t len;
   size_t cap;
+  bool mapped;
 } GroupVec;
 
 typedef struct {
@@ -94,10 +128,106 @@ typedef struct {
 } NameIndexVec;
 
 static RecordVec g_records = {0};
+static int32_t g_zero_evalue_score_exp = -300;
 
 static void die(const char *message) {
   fprintf(stderr, "%s\n", message);
   exit(1);
+}
+
+#ifdef MADV_WILLNEED
+static bool should_madvise_willneed(size_t size) {
+  const char *enabled = getenv("ORTHOMCLX_MMAP_WILLNEED");
+  const char *max_gb_value = getenv("ORTHOMCLX_MMAP_WILLNEED_MAX_GB");
+  double max_gb = 8.0;
+  char *end = NULL;
+  if (!enabled || !*enabled || strcmp(enabled, "0") == 0) return false;
+  if (max_gb_value && *max_gb_value) {
+    max_gb = strtod(max_gb_value, &end);
+    if (end == max_gb_value || max_gb <= 0.0) max_gb = 8.0;
+  }
+  return (double)size <= max_gb * 1024.0 * 1024.0 * 1024.0;
+}
+#endif
+
+static void *map_readonly_file(const char *path, size_t *size_out, bool required) {
+  int fd = open(path, O_RDONLY);
+  struct stat st;
+  void *mapped = NULL;
+  if (fd < 0) {
+    if (required) die("Could not open binary file for mmap");
+    return NULL;
+  }
+  if (fstat(fd, &st) != 0) {
+    close(fd);
+    die("Could not stat binary file for mmap");
+  }
+  if (st.st_size < 0) {
+    close(fd);
+    die("Invalid binary file size");
+  }
+  *size_out = (size_t)st.st_size;
+  if (*size_out == 0) {
+    close(fd);
+    return NULL;
+  }
+  mapped = mmap(NULL, *size_out, PROT_READ, MAP_SHARED, fd, 0);
+  close(fd);
+  if (mapped == MAP_FAILED) {
+    if (required) die("Could not mmap binary file");
+    return NULL;
+  }
+#ifdef MADV_WILLNEED
+  if (should_madvise_willneed(*size_out)) {
+    (void)madvise(mapped, *size_out, MADV_WILLNEED);
+  }
+#endif
+  return mapped;
+}
+
+static void release_record_vec(RecordVec *records) {
+  if (!records->items) return;
+  if (records->mapped) {
+    munmap(records->items, records->len * sizeof(SimilarityRecordBin));
+  } else {
+    free(records->items);
+  }
+  records->items = NULL;
+  records->len = 0;
+  records->cap = 0;
+  records->mapped = false;
+}
+
+static void release_ref_vec(RefVec *refs) {
+  if (!refs->items) return;
+  if (refs->mapped) {
+    munmap(refs->items, refs->len * sizeof(RecordRef));
+  } else {
+    free(refs->items);
+  }
+  refs->items = NULL;
+  refs->len = 0;
+  refs->cap = 0;
+  refs->mapped = false;
+}
+
+static void release_group_vec(GroupVec *groups) {
+  if (!groups->items) return;
+  if (groups->mapped) {
+    munmap(groups->items, groups->len * sizeof(QueryGroup));
+  } else {
+    free(groups->items);
+  }
+  groups->items = NULL;
+  groups->len = 0;
+  groups->cap = 0;
+  groups->mapped = false;
+}
+
+static double now_seconds(void) {
+  struct timespec ts;
+  timespec_get(&ts, TIME_UTC);
+  return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
 }
 
 static void *xmalloc(size_t size) {
@@ -159,14 +289,6 @@ static void split_first_two_tab_fields(char *line, char **first, char **second) 
   *end = '\0';
 }
 
-static void push_record(RecordVec *vec, SimilarityRecordBin item) {
-  if (vec->len == vec->cap) {
-    vec->cap = vec->cap ? vec->cap * 2 : 1024;
-    vec->items = (SimilarityRecordBin *)xrealloc(vec->items, vec->cap * sizeof(SimilarityRecordBin));
-  }
-  vec->items[vec->len++] = item;
-}
-
 static void push_group(GroupVec *vec, QueryGroup item) {
   if (vec->len == vec->cap) {
     vec->cap = vec->cap ? vec->cap * 2 : 256;
@@ -192,31 +314,17 @@ static void push_taxon_agg(TaxonAggVec *vec, TaxonAgg item) {
 }
 
 static bool load_ref_file(const char *path, size_t expected_count, RefVec *refs) {
-  FILE *handle = fopen(path, "rb");
-  long size = 0;
-  if (!handle) return false;
-  if (fseek(handle, 0, SEEK_END) != 0) {
-    fclose(handle);
+  size_t size = 0;
+  void *mapped = map_readonly_file(path, &size, false);
+  if (!mapped && size == 0) return false;
+  if (size != expected_count * sizeof(RecordRef)) {
+    if (mapped) munmap(mapped, size);
     return false;
   }
-  size = ftell(handle);
-  if (size < 0 || (size_t)size != expected_count * sizeof(RecordRef)) {
-    fclose(handle);
-    return false;
-  }
-  rewind(handle);
   refs->len = expected_count;
   refs->cap = expected_count;
-  refs->items = (RecordRef *)xmalloc((expected_count ? expected_count : 1) * sizeof(RecordRef));
-  if (expected_count && fread(refs->items, sizeof(RecordRef), expected_count, handle) != expected_count) {
-    fclose(handle);
-    free(refs->items);
-    refs->items = NULL;
-    refs->len = 0;
-    refs->cap = 0;
-    return false;
-  }
-  fclose(handle);
+  refs->items = (RecordRef *)mapped;
+  refs->mapped = true;
   return true;
 }
 
@@ -242,9 +350,37 @@ static int get_requested_thread_count(void) {
   }
 }
 
+#ifdef _OPENMP
+static void configure_openmp_threads(int requested_threads) {
+  omp_set_dynamic(0);
+  if (requested_threads > 0) {
+    omp_set_num_threads(requested_threads);
+  }
+}
+#endif
+
 static bool raw_only_mode(void) {
   const char *value = getenv("ORTHOMCLX_RAW_ONLY");
   return value && strcmp(value, "0") != 0;
+}
+
+static bool numeric_output_mode(void) {
+  const char *value = getenv("ORTHOMCLX_NUMERIC_OUTPUT");
+  return value && strcmp(value, "0") != 0;
+}
+
+static int is_zero_evalue(const SimilarityRecordBin *record) {
+  return record->evalue_mant == 0.0f && record->evalue_exp == 0;
+}
+
+static int compare_evalue(const SimilarityRecordBin *a, const SimilarityRecordBin *b) {
+  int a_zero = is_zero_evalue(a);
+  int b_zero = is_zero_evalue(b);
+  if (a_zero != b_zero) return a_zero ? -1 : 1;
+  if (a->evalue_exp != b->evalue_exp) return a->evalue_exp < b->evalue_exp ? -1 : 1;
+  if (a->evalue_mant < b->evalue_mant) return -1;
+  if (a->evalue_mant > b->evalue_mant) return 1;
+  return 0;
 }
 
 static int cmp_name_index(const void *left, const void *right) {
@@ -257,9 +393,10 @@ static int cmp_ref_query_evalue(const void *left, const void *right) {
   const SimilarityRecordBin *a = &g_records.items[((const RecordRef *)left)->record_index];
   const SimilarityRecordBin *b = &g_records.items[((const RecordRef *)right)->record_index];
   if (a->query_id != b->query_id) return a->query_id < b->query_id ? -1 : 1;
-  if (a->evalue_exp != b->evalue_exp) return a->evalue_exp < b->evalue_exp ? -1 : 1;
-  if (a->evalue_mant < b->evalue_mant) return -1;
-  if (a->evalue_mant > b->evalue_mant) return 1;
+  {
+    int cmp = compare_evalue(a, b);
+    if (cmp != 0) return cmp;
+  }
   if (a->subject_id != b->subject_id) return a->subject_id < b->subject_id ? -1 : 1;
   return 0;
 }
@@ -281,6 +418,80 @@ static int cmp_edge_output(const void *left, const void *right) {
   return 0;
 }
 
+static size_t inparalog_edge_bucket(const InparalogEdge *edge, size_t taxon_count) {
+  (void)taxon_count;
+  return (size_t)edge->taxon_id;
+}
+
+static void sort_edges_bucketed(EdgeVec *edges, size_t taxon_count) {
+  if (edges->len < 2) return;
+  double stage_start = now_seconds();
+  if (taxon_count == 0) die("Too few taxa for bucketed edge sort");
+  fprintf(stderr, "[indexed_inparalogs] bucket-sorting %zu edges across %zu taxon buckets\n", edges->len, taxon_count);
+  size_t *counts = (size_t *)calloc(taxon_count, sizeof(size_t));
+  size_t *offsets = (size_t *)calloc(taxon_count, sizeof(size_t));
+  size_t *nexts = (size_t *)calloc(taxon_count, sizeof(size_t));
+  if (!counts || !offsets || !nexts) die("Out of memory");
+
+  for (size_t i = 0; i < edges->len; i++) {
+    size_t bucket = inparalog_edge_bucket(&edges->items[i], taxon_count);
+    if (bucket >= taxon_count) die("Invalid edge bucket");
+    counts[bucket] += 1;
+  }
+  {
+    size_t offset = 0;
+    for (size_t bucket = 0; bucket < taxon_count; bucket++) {
+      offsets[bucket] = offset;
+      nexts[bucket] = offset;
+      offset += counts[bucket];
+    }
+  }
+
+  for (size_t bucket = 0; bucket < taxon_count; bucket++) {
+    size_t end = offsets[bucket] + counts[bucket];
+    size_t i = nexts[bucket];
+    while (i < end) {
+      size_t target = inparalog_edge_bucket(&edges->items[i], taxon_count);
+      if (target == bucket) {
+        i++;
+        nexts[bucket] = i;
+      } else {
+        if (target >= taxon_count) die("Invalid bucketed edge partition");
+        size_t target_end = offsets[target] + counts[target];
+        if (nexts[target] >= target_end) die("Invalid bucketed edge partition");
+        size_t swap_index = nexts[target]++;
+        InparalogEdge tmp = edges->items[i];
+        edges->items[i] = edges->items[swap_index];
+        edges->items[swap_index] = tmp;
+      }
+    }
+  }
+
+#ifdef _OPENMP
+  if (get_requested_thread_count() > 1) {
+    configure_openmp_threads(get_requested_thread_count());
+#pragma omp parallel for schedule(dynamic)
+    for (long long bucket = 0; bucket < (long long)taxon_count; bucket++) {
+      if (counts[(size_t)bucket] > 1) {
+        qsort(edges->items + offsets[(size_t)bucket], counts[(size_t)bucket], sizeof(InparalogEdge), cmp_edge_output);
+      }
+    }
+  } else
+#endif
+  {
+    for (size_t bucket = 0; bucket < taxon_count; bucket++) {
+      if (counts[bucket] > 1) {
+        qsort(edges->items + offsets[bucket], counts[bucket], sizeof(InparalogEdge), cmp_edge_output);
+      }
+    }
+  }
+
+  free(counts);
+  free(offsets);
+  free(nexts);
+  fprintf(stderr, "[indexed_inparalogs] bucketed edge sort complete in %.2fs\n", now_seconds() - stage_start);
+}
+
 static bool passes_evalue_cutoff(const SimilarityRecordBin *record, float cutoff_mant, int32_t cutoff_exp) {
   if (record->evalue_mant == 0.0f) return true;
   if (record->evalue_exp != cutoff_exp) return record->evalue_exp < cutoff_exp;
@@ -293,33 +504,69 @@ static bool passes_thresholds(const SimilarityRecordBin *record, float percent_m
 
 static double score_from_records(const SimilarityRecordBin *left, const SimilarityRecordBin *right, double zero_cutoff) {
   if (left->evalue_mant < zero_cutoff || right->evalue_mant < zero_cutoff) {
-    return ((double)left->evalue_exp + (double)right->evalue_exp) / -2.0;
+    int32_t left_exp = is_zero_evalue(left) ? g_zero_evalue_score_exp : left->evalue_exp;
+    int32_t right_exp = is_zero_evalue(right) ? g_zero_evalue_score_exp : right->evalue_exp;
+    return ((double)left_exp + (double)right_exp) / -2.0;
   }
   return (log10((double)left->evalue_mant * (double)right->evalue_mant) +
           (double)left->evalue_exp + (double)right->evalue_exp) /
          -2.0;
 }
 
-static RecordVec read_binary_records(const char *path) {
-  RecordVec records = {0};
-  FILE *handle = fopen(path, "rb");
-  if (!handle) die("Could not open similarities.bin");
-  SimilarityRecordBin record;
-  int32_t min_nonzero_exp = INT32_MAX;
-  while (fread(&record, sizeof(SimilarityRecordBin), 1, handle) == 1) {
-    if (record.evalue_mant != 0.0f && record.evalue_exp < min_nonzero_exp) {
-      min_nonzero_exp = record.evalue_exp;
+static bool load_similarity_stats(const char *binary_path, size_t record_count) {
+  char path[4096];
+  FILE *handle = NULL;
+  char key[128];
+  long long value = 0;
+  bool have_record_count = false;
+  bool have_zero_score = false;
+  build_compiled_path(path, sizeof(path), binary_path, "similarity.stats.tsv");
+  handle = fopen(path, "r");
+  if (!handle) return false;
+  while (fscanf(handle, "%127s\t%lld", key, &value) == 2) {
+    if (strcmp(key, "record_count") == 0) {
+      if ((size_t)value != record_count) {
+        fclose(handle);
+        return false;
+      }
+      have_record_count = true;
+    } else if (strcmp(key, "zero_evalue_score_exp") == 0) {
+      g_zero_evalue_score_exp = (int32_t)value;
+      have_zero_score = true;
     }
-    push_record(&records, record);
   }
   fclose(handle);
-  if (min_nonzero_exp != INT32_MAX) {
-    int32_t adjusted_zero_exp = min_nonzero_exp - 1;
-    for (size_t i = 0; i < records.len; i++) {
-      if (records.items[i].evalue_mant == 0.0f && records.items[i].evalue_exp == 0) {
-        records.items[i].evalue_exp = adjusted_zero_exp;
-      }
+  return have_record_count && have_zero_score;
+}
+
+static RecordVec read_binary_records(const char *path) {
+  RecordVec records = {0};
+  size_t size = 0;
+  void *mapped = map_readonly_file(path, &size, true);
+  int32_t min_nonzero_exp = INT32_MAX;
+  bool has_zero_evalue = false;
+  if (size % sizeof(SimilarityRecordBin) != 0) {
+    if (mapped) munmap(mapped, size);
+    die("similarities.bin size is not aligned to record size");
+  }
+  records.len = size / sizeof(SimilarityRecordBin);
+  records.cap = records.len;
+  records.items = (SimilarityRecordBin *)mapped;
+  records.mapped = true;
+  if (getenv("ORTHOMCLX_SKIP_SIMILARITY_SCAN") && load_similarity_stats(path, records.len)) {
+    fprintf(stderr, "[indexed_inparalogs] loaded similarity stats and skipped similarity scan: zero_evalue_score_exp=%d\n", g_zero_evalue_score_exp);
+    return records;
+  }
+  for (size_t i = 0; i < records.len; i++) {
+    SimilarityRecordBin *record = &records.items[i];
+    if (record->evalue_mant != 0.0f && record->evalue_exp < min_nonzero_exp) {
+      min_nonzero_exp = record->evalue_exp;
+    } else if (is_zero_evalue(record)) {
+      has_zero_evalue = true;
     }
+  }
+  if (has_zero_evalue && min_nonzero_exp != INT32_MAX) {
+    g_zero_evalue_score_exp = min_nonzero_exp - 1;
   }
   return records;
 }
@@ -345,6 +592,23 @@ static StringVec read_index_values(const char *path) {
   free(line);
   fclose(handle);
   return values;
+}
+
+static size_t read_index_count(const char *path) {
+  FILE *handle = fopen(path, "r");
+  if (!handle) die("Could not open index file");
+  size_t count = 0;
+  char *line = NULL;
+  size_t cap = 0;
+  while (read_line_alloc(handle, &line, &cap)) count++;
+  free(line);
+  fclose(handle);
+  return count;
+}
+
+static bool protein_id_less(StringVec *proteins, uint32_t left, uint32_t right) {
+  if (proteins->items) return strcmp(proteins->items[left], proteins->items[right]) < 0;
+  return left < right;
 }
 
 static NameIndexVec build_name_index(StringVec *proteins) {
@@ -378,7 +642,7 @@ static RefVec build_sorted_refs(size_t record_count, int (*cmp)(const void *, co
   refs.items = (RecordRef *)xmalloc(record_count * sizeof(RecordRef));
   refs.len = record_count;
   refs.cap = record_count;
-  for (size_t i = 0; i < record_count; i++) refs.items[i].record_index = (uint32_t)i;
+  for (size_t i = 0; i < record_count; i++) refs.items[i].record_index = (uint64_t)i;
   qsort(refs.items, refs.len, sizeof(RecordRef), cmp);
   return refs;
 }
@@ -395,6 +659,73 @@ static RefVec load_or_build_refs(const char *binary_path, size_t record_count, c
   return build_sorted_refs(record_count, cmp);
 }
 
+static QueryRange *build_query_ranges(RefVec *refs, size_t query_count) {
+  QueryRange *ranges = (QueryRange *)xmalloc((query_count ? query_count : 1) * sizeof(QueryRange));
+  for (size_t i = 0; i < query_count; i++) {
+    ranges[i].start = refs->len;
+    ranges[i].end = refs->len;
+  }
+  size_t i = 0;
+  while (i < refs->len) {
+    const SimilarityRecordBin *first = &g_records.items[refs->items[i].record_index];
+    uint32_t query_id = first->query_id;
+    size_t end = i + 1;
+    while (end < refs->len) {
+      const SimilarityRecordBin *record = &g_records.items[refs->items[end].record_index];
+      if (record->query_id != query_id) break;
+      end++;
+    }
+    if ((size_t)query_id < query_count) {
+      ranges[query_id].start = i;
+      ranges[query_id].end = end;
+    }
+    i = end;
+  }
+  return ranges;
+}
+
+static bool load_query_ranges_file(const char *path, size_t query_count, size_t ref_count, QueryRange **ranges_out) {
+  size_t size = 0;
+  QueryRangeBin *mapped = (QueryRangeBin *)map_readonly_file(path, &size, false);
+  size_t range_count = 0;
+  QueryRange *ranges = NULL;
+  if (!mapped && size == 0) return false;
+  if (size % sizeof(QueryRangeBin) != 0) {
+    if (mapped) munmap(mapped, size);
+    return false;
+  }
+  range_count = size / sizeof(QueryRangeBin);
+  ranges = (QueryRange *)xmalloc((query_count ? query_count : 1) * sizeof(QueryRange));
+  for (size_t i = 0; i < query_count; i++) {
+    ranges[i].start = ref_count;
+    ranges[i].end = ref_count;
+  }
+  for (size_t i = 0; i < query_count && i < range_count; i++) {
+    if (mapped[i].start > (uint64_t)ref_count || mapped[i].end > (uint64_t)ref_count || mapped[i].start > mapped[i].end) {
+      munmap(mapped, size);
+      free(ranges);
+      die("Invalid query range index");
+    }
+    ranges[i].start = (size_t)mapped[i].start;
+    ranges[i].end = (size_t)mapped[i].end;
+  }
+  munmap(mapped, size);
+  *ranges_out = ranges;
+  return true;
+}
+
+static QueryRange *load_or_build_query_ranges(const char *binary_path, RefVec *refs, size_t query_count) {
+  char path[4096];
+  QueryRange *ranges = NULL;
+  build_compiled_path(path, sizeof(path), binary_path, "ranges.query_subject.bin");
+  if (load_query_ranges_file(path, query_count, refs->len, &ranges)) {
+    fprintf(stderr, "[indexed_inparalogs] loaded prebuilt ranges: ranges.query_subject.bin\n");
+    return ranges;
+  }
+  fprintf(stderr, "[indexed_inparalogs] building query-subject ranges in-process\n");
+  return build_query_ranges(refs, query_count);
+}
+
 static GroupVec build_query_groups(RefVec *by_query_evalue) {
   GroupVec groups = {0};
   size_t i = 0;
@@ -403,19 +734,19 @@ static GroupVec build_query_groups(RefVec *by_query_evalue) {
     uint32_t query_id = first->query_id;
     size_t start = i;
     size_t end = i;
-    uint32_t best_inter_record_index = UINT32_MAX;
+    uint64_t best_inter_record_index = UINT64_MAX;
     while (end < by_query_evalue->len) {
       const SimilarityRecordBin *record = &g_records.items[by_query_evalue->items[end].record_index];
       if (record->query_id != query_id) break;
-      if (record->query_taxon_id != record->subject_taxon_id && best_inter_record_index == UINT32_MAX) {
+      if (record->query_taxon_id != record->subject_taxon_id && best_inter_record_index == UINT64_MAX) {
         best_inter_record_index = by_query_evalue->items[end].record_index;
       }
       end++;
     }
     QueryGroup group;
     group.query_id = query_id;
-    group.start = (uint32_t)start;
-    group.end = (uint32_t)end;
+    group.start = start;
+    group.end = end;
     group.best_inter_record_index = best_inter_record_index;
     push_group(&groups, group);
     i = end;
@@ -423,28 +754,61 @@ static GroupVec build_query_groups(RefVec *by_query_evalue) {
   return groups;
 }
 
-static QueryGroup *find_query_group(GroupVec *groups, uint32_t query_id) {
-  size_t left = 0;
-  size_t right = groups->len;
-  while (left < right) {
-    size_t mid = left + (right - left) / 2;
-    if (groups->items[mid].query_id < query_id) {
-      left = mid + 1;
-    } else {
-      right = mid;
+static bool load_query_groups_file(const char *path, size_t ref_count, GroupVec *groups) {
+  size_t size = 0;
+  void *mapped = map_readonly_file(path, &size, false);
+  if (!mapped && size == 0) return false;
+  if (sizeof(QueryGroup) != sizeof(QueryGroupBin) || size % sizeof(QueryGroupBin) != 0) {
+    if (mapped) munmap(mapped, size);
+    return false;
+  }
+  groups->len = size / sizeof(QueryGroupBin);
+  groups->cap = groups->len;
+  groups->items = (QueryGroup *)mapped;
+  groups->mapped = true;
+  for (size_t i = 0; i < groups->len; i++) {
+    if (groups->items[i].start > groups->items[i].end ||
+        groups->items[i].end > ref_count ||
+        (groups->items[i].best_inter_record_index != UINT64_MAX && groups->items[i].best_inter_record_index >= ref_count)) {
+      release_group_vec(groups);
+      die("Invalid query group index");
     }
   }
-  if (left < groups->len && groups->items[left].query_id == query_id) return &groups->items[left];
-  return NULL;
+  return true;
 }
 
-static SimilarityRecordBin *find_record_by_query_subject(RefVec *refs, uint32_t query_id, uint32_t subject_id) {
-  size_t left = 0;
-  size_t right = refs->len;
+static GroupVec load_or_build_query_groups(const char *binary_path, RefVec *by_query_evalue) {
+  char path[4096];
+  GroupVec groups = {0};
+  build_compiled_path(path, sizeof(path), binary_path, "groups.query_evalue.bin");
+  if (load_query_groups_file(path, by_query_evalue->len, &groups)) {
+    fprintf(stderr, "[indexed_inparalogs] loaded prebuilt groups: groups.query_evalue.bin\n");
+    return groups;
+  }
+  fprintf(stderr, "[indexed_inparalogs] building query groups in-process\n");
+  return build_query_groups(by_query_evalue);
+}
+
+static QueryGroup **build_query_group_lookup(GroupVec *groups, size_t query_count) {
+  QueryGroup **lookup = (QueryGroup **)calloc(query_count ? query_count : 1, sizeof(QueryGroup *));
+  if (!lookup) die("Out of memory");
+  for (size_t i = 0; i < groups->len; i++) {
+    if ((size_t)groups->items[i].query_id < query_count) {
+      lookup[groups->items[i].query_id] = &groups->items[i];
+    }
+  }
+  return lookup;
+}
+
+static SimilarityRecordBin *find_record_by_query_subject(RefVec *refs, QueryRange *query_ranges, size_t query_count, uint32_t query_id, uint32_t subject_id) {
+  if ((size_t)query_id >= query_count) return NULL;
+  size_t left = query_ranges[query_id].start;
+  size_t right = query_ranges[query_id].end;
+  if (left == right) return NULL;
   while (left < right) {
     size_t mid = left + (right - left) / 2;
     SimilarityRecordBin *record = &g_records.items[refs->items[mid].record_index];
-    if (record->query_id < query_id || (record->query_id == query_id && record->subject_id < subject_id)) {
+    if (record->subject_id < subject_id) {
       left = mid + 1;
     } else {
       right = mid;
@@ -461,13 +825,21 @@ static bool keep_intra_record(const SimilarityRecordBin *record, QueryGroup *gro
   if (record->query_taxon_id != record->subject_taxon_id) return false;
   if (record->query_id == record->subject_id) return false;
   if (!passes_thresholds(record, percent_match_cutoff, cutoff_mant, cutoff_exp)) return false;
-  if (!group || group->best_inter_record_index == UINT32_MAX) return true;
+  if (!group || group->best_inter_record_index == UINT64_MAX) return true;
 
   const SimilarityRecordBin *best_inter = &g_records.items[group->best_inter_record_index];
   if (record->evalue_mant < 0.001f) return true;
-  if (record->evalue_exp < best_inter->evalue_exp) return true;
-  if (record->evalue_exp == best_inter->evalue_exp && record->evalue_mant <= best_inter->evalue_mant) return true;
+  if (compare_evalue(record, best_inter) <= 0) return true;
   return false;
+}
+
+static bool should_stop_intra_query_scan(const SimilarityRecordBin *record, QueryGroup *group, float cutoff_mant, int32_t cutoff_exp) {
+  if (!group || group->best_inter_record_index == UINT64_MAX) {
+    return !passes_evalue_cutoff(record, cutoff_mant, cutoff_exp);
+  }
+  if (record->evalue_mant < 0.001f) return false;
+  if (!passes_evalue_cutoff(record, cutoff_mant, cutoff_exp)) return true;
+  return compare_evalue(record, &g_records.items[group->best_inter_record_index]) > 0;
 }
 
 static TaxonAgg *get_taxon_agg(TaxonAggVec *aggs, uint32_t taxon_id) {
@@ -484,9 +856,38 @@ static TaxonAgg *get_taxon_agg(TaxonAggVec *aggs, uint32_t taxon_id) {
   return &aggs->items[aggs->len - 1];
 }
 
+static bool has_bin_suffix(const char *path) {
+  size_t len = strlen(path);
+  const char *suffix = ".bin";
+  size_t suffix_len = strlen(suffix);
+  return len >= suffix_len && strcmp(path + len - suffix_len, suffix) == 0;
+}
+
+static bool *load_ortholog_id_mask_bin(const char *orthologs_path, size_t protein_count) {
+  bool *mask = (bool *)calloc(protein_count, sizeof(bool));
+  size_t size = 0;
+  PairEdgeBin *edges = NULL;
+  if (!mask) die("Out of memory");
+  edges = (PairEdgeBin *)map_readonly_file(orthologs_path, &size, true);
+  if (size % sizeof(PairEdgeBin) != 0) die("Ortholog graph file size is not aligned to edge size");
+  for (size_t i = 0; i < size / sizeof(PairEdgeBin); i++) {
+    if ((size_t)edges[i].seq_a >= protein_count || (size_t)edges[i].seq_b >= protein_count) {
+      die("Ortholog graph protein index is out of range");
+    }
+    mask[edges[i].seq_a] = true;
+    mask[edges[i].seq_b] = true;
+  }
+  if (edges) munmap(edges, size);
+  return mask;
+}
+
 static bool *load_ortholog_id_mask(const char *orthologs_path, NameIndexVec *protein_map, size_t protein_count) {
   bool *mask = (bool *)calloc(protein_count, sizeof(bool));
   if (!mask) die("Out of memory");
+  if (has_bin_suffix(orthologs_path)) {
+    free(mask);
+    return load_ortholog_id_mask_bin(orthologs_path, protein_count);
+  }
   FILE *handle = fopen(orthologs_path, "r");
   if (!handle) die("Could not open orthologs file");
   char *line = NULL;
@@ -508,8 +909,9 @@ static bool *load_ortholog_id_mask(const char *orthologs_path, NameIndexVec *pro
   return mask;
 }
 
-static EdgeVec build_inparalog_edges(GroupVec *groups, RefVec *by_query_subject, StringVec *proteins, bool *ortholog_mask, float percent_match_cutoff, float cutoff_mant, int32_t cutoff_exp, uint32_t shard_index, uint32_t shard_count, bool raw_only) {
+static EdgeVec build_inparalog_edges(GroupVec *groups, RefVec *by_query_evalue, RefVec *by_query_subject, QueryRange *query_subject_ranges, StringVec *proteins, bool *ortholog_mask, float percent_match_cutoff, float cutoff_mant, int32_t cutoff_exp, uint32_t shard_index, uint32_t shard_count, bool raw_only) {
   EdgeVec edges = {0};
+  QueryGroup **group_lookup = build_query_group_lookup(groups, proteins->len);
 #ifdef _OPENMP
   int requested_threads = get_requested_thread_count();
   if (requested_threads > 1) {
@@ -521,46 +923,45 @@ static EdgeVec build_inparalog_edges(GroupVec *groups, RefVec *by_query_subject,
     fprintf(stderr, "[indexed_inparalogs] using OpenMP threads=%d\n", thread_count);
     EdgeVec *thread_edges = (EdgeVec *)calloc((size_t)thread_count, sizeof(EdgeVec));
     if (!thread_edges) die("Out of memory");
-    uint64_t processed_records = 0;
+    uint64_t processed_groups = 0;
 
 #pragma omp parallel
     {
       int thread_id = omp_get_thread_num();
       EdgeVec *local_edges = &thread_edges[thread_id];
 
-#pragma omp for schedule(dynamic, 2048)
-      for (size_t i = 0; i < g_records.len; i++) {
-        SimilarityRecordBin *left = &g_records.items[i];
-        if (shard_count > 1 && (left->query_id % shard_count) != shard_index) continue;
-        {
-          uint64_t current_records = 0;
+#pragma omp for schedule(dynamic, 256)
+      for (size_t group_index = 0; group_index < groups->len; group_index++) {
+        QueryGroup *left_group = &groups->items[group_index];
+        if (shard_count > 1 && (left_group->query_id % shard_count) != shard_index) continue;
+        uint64_t current_groups = 0;
 #pragma omp atomic capture
-          current_records = ++processed_records;
-          if (current_records % 1000000ULL == 0) {
+        current_groups = ++processed_groups;
+        if (current_groups % 50000ULL == 0) {
 #pragma omp critical
-            fprintf(stderr, "[indexed_inparalogs] threads=%d processed %llu/%zu similarity records, %zu inparalogs in thread %d so far\n",
+          fprintf(stderr, "[indexed_inparalogs] threads=%d processed %llu/%zu query groups, %zu inparalogs in thread %d so far\n",
                     thread_count,
-                    (unsigned long long)current_records,
-                    g_records.len,
+                    (unsigned long long)current_groups,
+                    groups->len,
                     local_edges->len,
                     thread_id);
-          }
         }
-        {
-          QueryGroup *left_group = find_query_group(groups, left->query_id);
+        for (size_t pos = left_group->start; pos < left_group->end; pos++) {
+          SimilarityRecordBin *left = &g_records.items[by_query_evalue->items[pos].record_index];
+          if (should_stop_intra_query_scan(left, left_group, cutoff_mant, cutoff_exp)) break;
           if (!keep_intra_record(left, left_group, percent_match_cutoff, cutoff_mant, cutoff_exp)) continue;
-          if (strcmp(proteins->items[left->query_id], proteins->items[left->subject_id]) >= 0) continue;
+          if (!protein_id_less(proteins, left->query_id, left->subject_id)) continue;
 
-          SimilarityRecordBin *right = find_record_by_query_subject(by_query_subject, left->subject_id, left->query_id);
+          SimilarityRecordBin *right = find_record_by_query_subject(by_query_subject, query_subject_ranges, proteins->len, left->subject_id, left->query_id);
           if (!right) continue;
           {
-            QueryGroup *right_group = find_query_group(groups, right->query_id);
+            QueryGroup *right_group = (right->query_id < proteins->len) ? group_lookup[right->query_id] : NULL;
             if (!keep_intra_record(right, right_group, percent_match_cutoff, cutoff_mant, cutoff_exp)) continue;
           }
 
           {
             InparalogEdge edge;
-            if (strcmp(proteins->items[left->query_id], proteins->items[left->subject_id]) < 0) {
+            if (protein_id_less(proteins, left->query_id, left->subject_id)) {
               edge.seq_a = left->query_id;
               edge.seq_b = left->subject_id;
             } else {
@@ -601,34 +1002,37 @@ static EdgeVec build_inparalog_edges(GroupVec *groups, RefVec *by_query_subject,
     fprintf(stderr, "[indexed_inparalogs] requested %d threads, but this binary was built without OpenMP; falling back to single-threaded execution\n",
             get_requested_thread_count());
   }
-  for (size_t i = 0; i < g_records.len; i++) {
-    SimilarityRecordBin *left = &g_records.items[i];
-    if (shard_count > 1 && (left->query_id % shard_count) != shard_index) continue;
-    if (i > 0 && i % 1000000 == 0) {
-      fprintf(stderr, "[indexed_inparalogs] shard %u/%u processed %zu/%zu similarity records, %zu inparalogs so far\n",
-              shard_index + 1, shard_count, i, g_records.len, edges.len);
+  for (size_t group_index = 0; group_index < groups->len; group_index++) {
+    QueryGroup *left_group = &groups->items[group_index];
+    if (shard_count > 1 && (left_group->query_id % shard_count) != shard_index) continue;
+    if (group_index > 0 && group_index % 50000 == 0) {
+      fprintf(stderr, "[indexed_inparalogs] shard %u/%u processed %zu/%zu query groups, %zu inparalogs so far\n",
+              shard_index + 1, shard_count, group_index, groups->len, edges.len);
     }
-    QueryGroup *left_group = find_query_group(groups, left->query_id);
-    if (!keep_intra_record(left, left_group, percent_match_cutoff, cutoff_mant, cutoff_exp)) continue;
-    if (strcmp(proteins->items[left->query_id], proteins->items[left->subject_id]) >= 0) continue;
+    for (size_t pos = left_group->start; pos < left_group->end; pos++) {
+      SimilarityRecordBin *left = &g_records.items[by_query_evalue->items[pos].record_index];
+      if (should_stop_intra_query_scan(left, left_group, cutoff_mant, cutoff_exp)) break;
+      if (!keep_intra_record(left, left_group, percent_match_cutoff, cutoff_mant, cutoff_exp)) continue;
+      if (!protein_id_less(proteins, left->query_id, left->subject_id)) continue;
 
-    SimilarityRecordBin *right = find_record_by_query_subject(by_query_subject, left->subject_id, left->query_id);
-    if (!right) continue;
-    QueryGroup *right_group = find_query_group(groups, right->query_id);
-    if (!keep_intra_record(right, right_group, percent_match_cutoff, cutoff_mant, cutoff_exp)) continue;
+      SimilarityRecordBin *right = find_record_by_query_subject(by_query_subject, query_subject_ranges, proteins->len, left->subject_id, left->query_id);
+      if (!right) continue;
+      QueryGroup *right_group = (right->query_id < proteins->len) ? group_lookup[right->query_id] : NULL;
+      if (!keep_intra_record(right, right_group, percent_match_cutoff, cutoff_mant, cutoff_exp)) continue;
 
-    InparalogEdge edge;
-    if (strcmp(proteins->items[left->query_id], proteins->items[left->subject_id]) < 0) {
-      edge.seq_a = left->query_id;
-      edge.seq_b = left->subject_id;
-    } else {
-      edge.seq_a = left->subject_id;
-      edge.seq_b = left->query_id;
+      InparalogEdge edge;
+      if (protein_id_less(proteins, left->query_id, left->subject_id)) {
+        edge.seq_a = left->query_id;
+        edge.seq_b = left->subject_id;
+      } else {
+        edge.seq_a = left->subject_id;
+        edge.seq_b = left->query_id;
+      }
+      edge.taxon_id = left->query_taxon_id;
+      edge.unnormalized_score = score_from_records(left, right, 0.01);
+      edge.normalized_score = 0.0;
+      push_edge(&edges, edge);
     }
-    edge.taxon_id = left->query_taxon_id;
-    edge.unnormalized_score = score_from_records(left, right, 0.01);
-    edge.normalized_score = 0.0;
-    push_edge(&edges, edge);
   }
 #endif
 
@@ -640,7 +1044,7 @@ static EdgeVec build_inparalog_edges(GroupVec *groups, RefVec *by_query_subject,
 #ifdef _OPENMP
     int requested_threads = get_requested_thread_count();
     if (requested_threads > 1 && edges.len > 0) {
-      omp_set_num_threads(requested_threads);
+      configure_openmp_threads(requested_threads);
       {
         int thread_count = omp_get_max_threads();
         size_t taxon_count = (size_t)max_taxon + 1;
@@ -720,8 +1124,9 @@ static EdgeVec build_inparalog_edges(GroupVec *groups, RefVec *by_query_subject,
       }
       free(aggs.items);
     }
-    qsort(edges.items, edges.len, sizeof(InparalogEdge), cmp_edge_output);
+    sort_edges_bucketed(&edges, (size_t)max_taxon + 1);
   }
+  free(group_lookup);
   return edges;
 }
 
@@ -738,11 +1143,34 @@ static void make_dir(const char *path) {
 static void write_inparalogs(const char *path, EdgeVec *edges, StringVec *proteins) {
   FILE *handle = fopen(path, "w");
   if (!handle) die("Could not open inparalog output");
+  setvbuf(handle, NULL, _IOFBF, OUTPUT_BUFFER_SIZE);
+  if (numeric_output_mode()) {
+    for (size_t i = 0; i < edges->len; i++) {
+      fprintf(handle, "%u\t%u\t%.3f\n",
+              edges->items[i].seq_a,
+              edges->items[i].seq_b,
+              round_score(edges->items[i].normalized_score));
+    }
+  } else {
+    for (size_t i = 0; i < edges->len; i++) {
+      fprintf(handle, "%s\t%s\t%.3f\n",
+              proteins->items[edges->items[i].seq_a],
+              proteins->items[edges->items[i].seq_b],
+              round_score(edges->items[i].normalized_score));
+    }
+  }
+  fclose(handle);
+}
+
+static void write_inparalogs_graph_bin(const char *path, EdgeVec *edges) {
+  FILE *handle = fopen(path, "wb");
+  if (!handle) die("Could not open inparalog graph output");
+  setvbuf(handle, NULL, _IOFBF, OUTPUT_BUFFER_SIZE);
   for (size_t i = 0; i < edges->len; i++) {
-    fprintf(handle, "%s\t%s\t%.3f\n",
-            proteins->items[edges->items[i].seq_a],
-            proteins->items[edges->items[i].seq_b],
-            round_score(edges->items[i].normalized_score));
+    PairEdgeBin edge;
+    edge.seq_a = edges->items[i].seq_a;
+    edge.seq_b = edges->items[i].seq_b;
+    if (fwrite(&edge, sizeof(edge), 1, handle) != 1) die("Could not write inparalog graph output");
   }
   fclose(handle);
 }
@@ -750,6 +1178,7 @@ static void write_inparalogs(const char *path, EdgeVec *edges, StringVec *protei
 static void write_inparalogs_raw(const char *path, EdgeVec *edges, StringVec *proteins, StringVec *taxa) {
   FILE *handle = fopen(path, "w");
   if (!handle) die("Could not open inparalog raw output");
+  setvbuf(handle, NULL, _IOFBF, OUTPUT_BUFFER_SIZE);
   for (size_t i = 0; i < edges->len; i++) {
     fprintf(handle, "%s\t%s\t%s\t%.12f\n",
             proteins->items[edges->items[i].seq_a],
@@ -769,6 +1198,7 @@ static void write_summary(FILE *handle, size_t record_count, size_t query_group_
 }
 
 static void free_strings(StringVec *values) {
+  if (!values->items) return;
   for (size_t i = 0; i < values->len; i++) free(values->items[i]);
   free(values->items);
 }
@@ -782,6 +1212,8 @@ int main(int argc, char **argv) {
     usage();
     return 1;
   }
+  double total_start = now_seconds();
+  double stage_start = 0.0;
 
   const char *binary_path = argv[1];
   const char *proteins_path = argv[2];
@@ -799,41 +1231,80 @@ int main(int argc, char **argv) {
     if (shard_count == 0 || shard_index >= shard_count) die("Invalid shard arguments");
   }
 
+  stage_start = now_seconds();
   g_records = read_binary_records(binary_path);
-  StringVec proteins = read_index_values(proteins_path);
-  StringVec taxa = read_index_values(taxa_path);
-  RefVec by_query_evalue = load_or_build_refs(binary_path, g_records.len, "refs.query_evalue.bin", cmp_ref_query_evalue);
-  RefVec by_query_subject = load_or_build_refs(binary_path, g_records.len, "refs.query_subject.bin", cmp_ref_query_subject);
-  GroupVec groups = build_query_groups(&by_query_evalue);
-  NameIndexVec protein_map = build_name_index(&proteins);
-  bool *ortholog_mask = load_ortholog_id_mask(orthologs_path, &protein_map, proteins.len);
+  fprintf(stderr, "[indexed_inparalogs] loaded %zu similarity records in %.2fs\n", g_records.len, now_seconds() - stage_start);
+  size_t record_count = g_records.len;
+  stage_start = now_seconds();
   bool raw_only = raw_only_mode();
-  EdgeVec edges = build_inparalog_edges(&groups, &by_query_subject, &proteins, ortholog_mask, percent_match_cutoff, cutoff_mant, cutoff_exp, shard_index, shard_count, raw_only);
+  bool numeric_names_not_needed = numeric_output_mode() && !raw_only;
+  StringVec proteins = {0};
+  StringVec taxa = {0};
+  if (numeric_names_not_needed) {
+    proteins.len = read_index_count(proteins_path);
+    taxa.len = read_index_count(taxa_path);
+  } else {
+    proteins = read_index_values(proteins_path);
+    taxa = read_index_values(taxa_path);
+  }
+  fprintf(stderr, "[indexed_inparalogs] loaded %zu proteins and %zu taxa in %.2fs\n", proteins.len, taxa.len, now_seconds() - stage_start);
+  size_t protein_count = proteins.len;
+  size_t taxon_count = taxa.len;
+  stage_start = now_seconds();
+  RefVec by_query_evalue = load_or_build_refs(binary_path, g_records.len, "refs.query_evalue.bin", cmp_ref_query_evalue);
+  fprintf(stderr, "[indexed_inparalogs] loaded/built query-evalue reference index in %.2fs\n", now_seconds() - stage_start);
+  stage_start = now_seconds();
+  GroupVec groups = load_or_build_query_groups(binary_path, &by_query_evalue);
+  bool need_ortholog_name_index = !has_bin_suffix(orthologs_path);
+  NameIndexVec protein_map = {0};
+  if (need_ortholog_name_index) {
+    protein_map = build_name_index(&proteins);
+  }
+  bool *ortholog_mask = load_ortholog_id_mask(orthologs_path, &protein_map, proteins.len);
+  fprintf(stderr, "[indexed_inparalogs] built %zu query groups and ortholog mask in %.2fs\n", groups.len, now_seconds() - stage_start);
+  size_t group_count = groups.len;
+  stage_start = now_seconds();
+  RefVec by_query_subject = load_or_build_refs(binary_path, g_records.len, "refs.query_subject.bin", cmp_ref_query_subject);
+  fprintf(stderr, "[indexed_inparalogs] loaded/built query-subject reference index in %.2fs\n", now_seconds() - stage_start);
+  stage_start = now_seconds();
+  QueryRange *query_subject_ranges = load_or_build_query_ranges(binary_path, &by_query_subject, proteins.len);
+  fprintf(stderr, "[indexed_inparalogs] loaded/built query-subject lookup ranges in %.2fs\n", now_seconds() - stage_start);
+  stage_start = now_seconds();
+  EdgeVec edges = build_inparalog_edges(&groups, &by_query_evalue, &by_query_subject, query_subject_ranges, &proteins, ortholog_mask, percent_match_cutoff, cutoff_mant, cutoff_exp, shard_index, shard_count, raw_only);
+  fprintf(stderr, "[indexed_inparalogs] built %zu inparalog edges in %.2fs\n", edges.len, now_seconds() - stage_start);
+  free(ortholog_mask);
+  free(protein_map.items);
+  release_group_vec(&groups);
+  free(query_subject_ranges);
+  release_ref_vec(&by_query_evalue);
+  release_ref_vec(&by_query_subject);
+  release_record_vec(&g_records);
 
   make_dir(out_dir);
   char out_path[4096];
   char raw_path[4096];
+  char graph_path[4096];
   char summary_path[4096];
   snprintf(out_path, sizeof(out_path), "%s/inparalogs.indexed.txt", out_dir);
   snprintf(raw_path, sizeof(raw_path), "%s/inparalogs.indexed.raw.tsv", out_dir);
+  snprintf(graph_path, sizeof(graph_path), "%s/inparalogs.indexed.graph.bin", out_dir);
   snprintf(summary_path, sizeof(summary_path), "%s/inparalogs.indexed.summary.tsv", out_dir);
-  write_inparalogs_raw(raw_path, &edges, &proteins, &taxa);
-  if (!raw_only) {
+  stage_start = now_seconds();
+  if (raw_only) {
+    write_inparalogs_raw(raw_path, &edges, &proteins, &taxa);
+  } else {
     write_inparalogs(out_path, &edges, &proteins);
   }
+  write_inparalogs_graph_bin(graph_path, &edges);
   FILE *summary = fopen(summary_path, "w");
   if (!summary) die("Could not open summary output");
-  write_summary(summary, g_records.len, groups.len, edges.len, proteins.len, taxa.len);
+  write_summary(summary, record_count, group_count, edges.len, protein_count, taxon_count);
   fclose(summary);
+  fprintf(stderr, "[indexed_inparalogs] wrote outputs in %.2fs\n", now_seconds() - stage_start);
 
   free(edges.items);
-  free(ortholog_mask);
-  free(protein_map.items);
-  free(groups.items);
-  free(by_query_evalue.items);
-  free(by_query_subject.items);
-  free(g_records.items);
   free_strings(&proteins);
   free_strings(&taxa);
+  fprintf(stderr, "[indexed_inparalogs] complete in %.2fs\n", now_seconds() - total_start);
   return 0;
 }

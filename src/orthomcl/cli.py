@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -13,8 +14,21 @@ from orthomcl.groups import mcl_to_groups_file
 from orthomcl.indexed_pairs import run_indexed_pairs
 from orthomcl.mcl import MclRunConfig, run_mcl
 from orthomcl.parse_blast_compiled import parse_blast_to_compiled
-from orthomcl.pairs import build_pairs
 from orthomcl.pipeline import IntegratedRunConfig, RunConfig, run_integrated_pipeline, run_pipeline
+
+
+def threaded_env(threads: int) -> dict[str, str]:
+    env = dict(os.environ)
+    thread_count = str(max(1, threads))
+    env["ORTHOMCLX_THREADS"] = thread_count
+    env["OMP_NUM_THREADS"] = thread_count
+    env.setdefault("OMP_PROC_BIND", "true")
+    env.setdefault("OMP_PLACES", "cores")
+    return env
+
+
+def format_duration(seconds: float) -> str:
+    return f"{seconds:.2f}s"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,6 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--blast",
         help="Integrated mode: BLAST output in m8 format",
+    )
+    parser.add_argument(
+        "--species-list",
+        dest="integrated_species_list",
+        help="Integrated mode: optional file listing species names to resolve against a BLAST directory",
     )
     parser.add_argument(
         "--out",
@@ -73,6 +92,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Integrated mode: MCL executable to run when --run-mcl is used",
     )
     parser.add_argument(
+        "--mcxload-binary",
+        dest="integrated_mcxload_binary",
+        default="mcxload",
+        help="Integrated mode: mcxload executable used to convert mclInput before --run-mcl",
+    )
+    parser.add_argument(
         "--inflation",
         dest="integrated_mcl_inflation",
         type=float,
@@ -83,7 +108,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--mcl-threads",
         dest="integrated_mcl_threads",
         type=int,
-        help="Integrated mode: MCL thread count when --run-mcl is used",
+        help="Integrated mode: MCL thread count when --run-mcl is used; defaults to --threads",
+    )
+    parser.add_argument(
+        "--mcl-scheme",
+        dest="integrated_mcl_scheme",
+        type=int,
+        help="Integrated mode: MCL pruning scheme, 1-7; lower is faster/leaner, default leaves MCL unchanged",
+    )
+    parser.add_argument(
+        "--mcl-resource",
+        dest="integrated_mcl_resource",
+        type=int,
+        help="Integrated mode: MCL resource cap passed as -resource",
     )
     parser.add_argument(
         "--groups-prefix",
@@ -136,32 +173,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path for rejected proteins",
     )
 
-    pairs_parser = subparsers.add_parser(
-        "pairs",
-        help="Build ortholog, inparalog, and coortholog files from parsed similarities",
-    )
-    pairs_parser.add_argument("similar_sequences", help="Parsed similarity file")
-    pairs_parser.add_argument("out_dir", help="Output directory")
-    pairs_parser.add_argument(
-        "--percent-match-cutoff",
-        type=float,
-        required=True,
-        help="Minimum percent match cutoff",
-    )
-    pairs_parser.add_argument(
-        "--evalue-cutoff",
-        "--evalue-exp-cutoff",
-        type=float,
-        required=True,
-        help="Maximum allowed e-value, for example 1e-3 or 0.05",
-    )
-    pairs_parser.add_argument(
-        "--engine",
-        choices=["auto", "python", "c"],
-        default="python",
-        help="Execution engine for the heavy pair-building stage",
-    )
-
     mcl_runner = subparsers.add_parser(
         "mcl",
         help="Run the external MCL binary on an mclInput file",
@@ -179,6 +190,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="MCL executable to run",
     )
     mcl_runner.add_argument(
+        "--mcxload-binary",
+        default="mcxload",
+        help="mcxload executable used to convert mclInput before running MCL",
+    )
+    mcl_runner.add_argument(
         "--inflation",
         type=float,
         default=1.5,
@@ -188,6 +204,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--threads",
         type=int,
         help="Optional MCL thread count",
+    )
+    mcl_runner.add_argument(
+        "--scheme",
+        type=int,
+        help="Optional MCL pruning scheme, 1-7; lower is faster/leaner",
+    )
+    mcl_runner.add_argument(
+        "--resource",
+        type=int,
+        help="Optional MCL resource cap passed as -resource",
     )
 
     mcl_groups = subparsers.add_parser(
@@ -209,6 +235,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run direct BLAST-to-binary parsing and indexed pairs, optionally run MCL, and write groups.txt",
     )
     run_parser.add_argument("--blast", required=True, help="BLAST output in m8 format")
+    run_parser.add_argument(
+        "--species-list",
+        help="Optional file listing species names to resolve against a BLAST directory",
+    )
     run_parser.add_argument(
         "--fasta-dir",
         required=True,
@@ -243,6 +273,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="MCL executable to run when --run-mcl is used",
     )
     run_parser.add_argument(
+        "--mcxload-binary",
+        default="mcxload",
+        help="mcxload executable used to convert mclInput before --run-mcl",
+    )
+    run_parser.add_argument(
         "--inflation",
         type=float,
         default=1.5,
@@ -251,7 +286,17 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--mcl-threads",
         type=int,
-        help="Optional MCL thread count when --run-mcl is used",
+        help="Optional MCL thread count when --run-mcl is used; defaults to --threads",
+    )
+    run_parser.add_argument(
+        "--mcl-scheme",
+        type=int,
+        help="MCL pruning scheme, 1-7; lower is faster/leaner, default leaves MCL unchanged",
+    )
+    run_parser.add_argument(
+        "--mcl-resource",
+        type=int,
+        help="MCL resource cap passed as -resource",
     )
     run_parser.add_argument(
         "--groups-prefix",
@@ -288,6 +333,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory of compliant FASTA files named as taxon.fasta",
     )
     parse_compiled.add_argument("out_dir", help="Output directory for compiled artifacts")
+    parse_compiled.add_argument(
+        "--species-list",
+        help="Optional file listing species names to resolve against a BLAST directory",
+    )
+    parse_compiled.add_argument(
+        "--threads",
+        type=int,
+        default=1,
+        help="Number of parser workers to use when blast_file is a directory of per-species BLAST outputs",
+    )
 
     indexed_orthologs = subparsers.add_parser(
         "indexed-orthologs",
@@ -335,6 +390,12 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Maximum allowed e-value, for example 1e-3 or 0.05",
     )
+    indexed_inparalogs.add_argument(
+        "--threads",
+        type=int,
+        default=1,
+        help="Number of worker threads to use; values > 1 enable OpenMP when available",
+    )
 
     indexed_coorthologs = subparsers.add_parser(
         "indexed-coorthologs",
@@ -356,6 +417,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         required=True,
         help="Maximum allowed e-value, for example 1e-3 or 0.05",
+    )
+    indexed_coorthologs.add_argument(
+        "--threads",
+        type=int,
+        default=1,
+        help="Number of worker threads to use; values > 1 enable OpenMP when available",
     )
 
     indexed_pairs = subparsers.add_parser(
@@ -426,12 +493,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 out_dir=out_dir,
                 percent_match_cutoff=args.integrated_percent_match_cutoff,
                 evalue_exp_cutoff=args.integrated_evalue_exp_cutoff,
+                species_list=Path(args.integrated_species_list) if args.integrated_species_list else None,
                 threads=args.integrated_threads,
                 run_mcl=args.integrated_run_mcl,
                 mcl_output=Path(args.integrated_mcl_output) if args.integrated_mcl_output else None,
                 mcl_binary=args.integrated_mcl_binary,
+                mcxload_binary=args.integrated_mcxload_binary,
                 mcl_inflation=args.integrated_mcl_inflation,
                 mcl_threads=args.integrated_mcl_threads,
+                mcl_scheme=args.integrated_mcl_scheme,
+                mcl_resource=args.integrated_mcl_resource,
                 groups_prefix=args.integrated_groups_prefix,
                 start_group_id=args.integrated_start_group_id,
             )
@@ -469,18 +540,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 sys.stdout.write(f"  {file_name}\t{int(reject_percent)}%\n")
         return 0
 
-    if args.command == "pairs":
-        build_pairs(
-            args.similar_sequences,
-            args.out_dir,
-            args.percent_match_cutoff,
-            args.evalue_exp_cutoff,
-            engine=args.engine,
-        )
-        return 0
-
     if args.command == "mcl":
         output_path = Path(args.output)
+        step_start = time.perf_counter()
         run_mcl(
             MclRunConfig(
                 input_path=Path(args.mcl_input),
@@ -488,15 +550,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 inflation=args.inflation,
                 threads=args.threads,
                 binary=args.binary,
+                mcxload_binary=args.mcxload_binary,
+                scheme=args.scheme,
+                resource=args.resource,
             )
         )
         sys.stdout.write(f"mcl output written to {output_path}\n")
+        sys.stdout.write(f"elapsed: {format_duration(time.perf_counter() - step_start)}\n")
         return 0
 
     if args.command == "mcl-to-groups":
         output_path = Path(args.output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        step_start = time.perf_counter()
         mcl_to_groups_file(args.mcl_output, output_path, args.prefix, args.start_id)
+        sys.stdout.write(f"groups written to {output_path}\n")
+        sys.stdout.write(f"elapsed: {format_duration(time.perf_counter() - step_start)}\n")
         return 0
 
     if args.command == "run":
@@ -508,12 +577,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 fasta_dir=Path(args.fasta_dir),
                 out_dir=Path(args.out_dir),
                 percent_match_cutoff=args.percent_match_cutoff,
-                evalue_exp_cutoff=args.evalue_exp_cutoff,
+                evalue_exp_cutoff=args.evalue_cutoff,
+                species_list=Path(args.species_list) if args.species_list else None,
                 run_mcl=args.run_mcl,
                 mcl_output=Path(args.mcl_output) if args.mcl_output else None,
                 mcl_binary=args.mcl_binary,
+                mcxload_binary=args.mcxload_binary,
                 mcl_inflation=args.inflation,
                 mcl_threads=args.mcl_threads,
+                mcl_scheme=args.mcl_scheme,
+                mcl_resource=args.mcl_resource,
                 groups_prefix=args.groups_prefix,
                 start_group_id=args.start_group_id,
                 threads=args.threads,
@@ -522,6 +595,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "compile-similarities":
+        step_start = time.perf_counter()
         summary = compile_similarities(args.similar_sequences, args.out_dir)
         sys.stdout.write(
             f"compiled {summary.record_count} records, "
@@ -531,10 +605,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.write(f"binary: {summary.binary_path}\n")
         sys.stdout.write(f"proteins: {summary.proteins_path}\n")
         sys.stdout.write(f"taxa: {summary.taxa_path}\n")
+        sys.stdout.write(f"elapsed: {format_duration(time.perf_counter() - step_start)}\n")
         return 0
 
     if args.command == "parse-blast-compiled":
-        summary = parse_blast_to_compiled(args.blast_file, args.fasta_dir, args.out_dir)
+        step_start = time.perf_counter()
+        summary = parse_blast_to_compiled(
+            args.blast_file,
+            args.fasta_dir,
+            args.out_dir,
+            threads=args.threads,
+            species_list=args.species_list,
+        )
         sys.stdout.write(
             f"compiled {summary.record_count} records, "
             f"{summary.protein_count} proteins, "
@@ -543,6 +625,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.write(f"binary: {summary.binary_path}\n")
         sys.stdout.write(f"proteins: {summary.proteins_path}\n")
         sys.stdout.write(f"taxa: {summary.taxa_path}\n")
+        sys.stdout.write(f"elapsed: {format_duration(time.perf_counter() - step_start)}\n")
         return 0
 
     if args.command == "indexed-orthologs":
@@ -556,10 +639,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_path = Path(args.out_dir)
         output_path.mkdir(parents=True, exist_ok=True)
         import subprocess
-        cutoff_mant, cutoff_exp = parse_evalue_cutoff(args.evalue_exp_cutoff)
-        env = dict(os.environ)
-        env["ORTHOMCLX_THREADS"] = str(max(1, args.threads))
-
+        cutoff_mant, cutoff_exp = parse_evalue_cutoff(args.evalue_cutoff)
+        env = threaded_env(args.threads)
+        step_start = time.perf_counter()
         subprocess.run(
             [
                 str(binary),
@@ -575,6 +657,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             check=True,
         )
         sys.stdout.write(f"indexed ortholog outputs written to {output_path}\n")
+        sys.stdout.write(f"elapsed: {format_duration(time.perf_counter() - step_start)}\n")
         return 0
 
     if args.command == "indexed-inparalogs":
@@ -588,8 +671,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_path = Path(args.out_dir)
         output_path.mkdir(parents=True, exist_ok=True)
         import subprocess
-        cutoff_mant, cutoff_exp = parse_evalue_cutoff(args.evalue_exp_cutoff)
-
+        cutoff_mant, cutoff_exp = parse_evalue_cutoff(args.evalue_cutoff)
+        env = threaded_env(args.threads)
+        step_start = time.perf_counter()
         subprocess.run(
             [
                 str(binary),
@@ -602,9 +686,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 str(cutoff_mant),
                 str(cutoff_exp),
             ],
+            env=env,
             check=True,
         )
         sys.stdout.write(f"indexed inparalog outputs written to {output_path}\n")
+        sys.stdout.write(f"elapsed: {format_duration(time.perf_counter() - step_start)}\n")
         return 0
 
     if args.command == "indexed-coorthologs":
@@ -618,8 +704,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_path = Path(args.out_dir)
         output_path.mkdir(parents=True, exist_ok=True)
         import subprocess
-        cutoff_mant, cutoff_exp = parse_evalue_cutoff(args.evalue_exp_cutoff)
-
+        cutoff_mant, cutoff_exp = parse_evalue_cutoff(args.evalue_cutoff)
+        env = threaded_env(args.threads)
+        step_start = time.perf_counter()
         subprocess.run(
             [
                 str(binary),
@@ -633,17 +720,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                 str(cutoff_mant),
                 str(cutoff_exp),
             ],
+            env=env,
             check=True,
         )
         sys.stdout.write(f"indexed coortholog outputs written to {output_path}\n")
+        sys.stdout.write(f"elapsed: {format_duration(time.perf_counter() - step_start)}\n")
         return 0
 
     if args.command == "indexed-pairs":
+        step_start = time.perf_counter()
         summary = run_indexed_pairs(
             args.compiled_dir,
             args.out_dir,
             args.percent_match_cutoff,
-            args.evalue_exp_cutoff,
+            args.evalue_cutoff,
             threads=args.threads,
         )
         sys.stdout.write(
@@ -653,6 +743,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"rbh_1to1={summary.rbh_count}, "
             f"mcl={summary.mcl_count}\n"
         )
+        sys.stdout.write(f"elapsed: {format_duration(time.perf_counter() - step_start)}\n")
         return 0
 
     parser.error(f"Unknown command: {args.command}")

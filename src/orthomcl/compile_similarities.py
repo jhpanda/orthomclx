@@ -28,11 +28,6 @@ def compile_similarities(
     out_dir: Union[str, Path],
 ) -> CompiledSimilaritySummary:
     records = read_similarity_records(similar_sequences_path)
-    min_nonzero_exp = min(
-        (record.evalue_exp for record in records if record.evalue_mant != 0),
-        default=None,
-    )
-    adjusted_zero_exp = (min_nonzero_exp - 1) if min_nonzero_exp is not None else 0
     output_dir = ensure_directory(out_dir)
     proteins_path = output_dir / "proteins.tsv"
     taxa_path = output_dir / "taxa.tsv"
@@ -55,9 +50,6 @@ def compile_similarities(
             subject_idx = get_index(protein_index, record.subject_id)
             query_taxon_idx = get_index(taxon_index, record.query_taxon)
             subject_taxon_idx = get_index(taxon_index, record.subject_taxon)
-            evalue_exp = int(record.evalue_exp)
-            if float(record.evalue_mant) == 0.0 and evalue_exp == 0:
-                evalue_exp = adjusted_zero_exp
             binary_handle.write(
                 RECORD_STRUCT.pack(
                     query_idx,
@@ -65,7 +57,7 @@ def compile_similarities(
                     query_taxon_idx,
                     subject_taxon_idx,
                     float(record.evalue_mant),
-                    evalue_exp,
+                    int(record.evalue_exp),
                     float(record.percent_identity),
                     float(record.percent_match),
                 )

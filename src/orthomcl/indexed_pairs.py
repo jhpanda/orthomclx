@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import subprocess
+import time
 from pathlib import Path
-from typing import List, Union
+from typing import List, Optional, Union
 
 from orthomcl.compat import dataclass
 from orthomcl.evalue import parse_evalue_cutoff
-
-from orthomcl.io import format_score, round_score, write_mcl_input
-from orthomcl.models import EdgeRecord
+from orthomcl.process_monitor import run_monitored
+from orthomcl.similarity_indexes import build_similarity_indexes
 
 
 @dataclass(slots=True)
@@ -20,23 +21,29 @@ class IndexedPairsSummary:
     rbh_count: int
     mcl_count: int
     out_dir: Path
+    mcl_input_parts: list[Path]
+    mcl_input_path: Optional[Path] = None
+    mcl_tab_path: Optional[Path] = None
+    mcl_input_is_numeric: bool = False
+    mcl_numeric_domain_size: Optional[int] = None
 
 
-@dataclass(slots=True)
-class RawOrtholog:
-    seq_a: str
-    seq_b: str
-    taxon_a: str
-    taxon_b: str
-    unnormalized_score: float
+def threaded_env(threads: int, *, numeric_output: bool = False, skip_rbh_output: bool = False) -> dict[str, str]:
+    env = dict(os.environ)
+    thread_count = str(max(1, threads))
+    env["ORTHOMCLX_THREADS"] = thread_count
+    env["OMP_NUM_THREADS"] = thread_count
+    if numeric_output:
+        env["ORTHOMCLX_NUMERIC_OUTPUT"] = "1"
+    if skip_rbh_output:
+        env["ORTHOMCLX_SKIP_RBH_OUTPUT"] = "1"
+    env.setdefault("OMP_PROC_BIND", "true")
+    env.setdefault("OMP_PLACES", "cores")
+    return env
 
 
-@dataclass(slots=True)
-class RawInparalog:
-    seq_a: str
-    seq_b: str
-    taxon_id: str
-    unnormalized_score: float
+def format_duration(seconds: float) -> str:
+    return f"{seconds:.2f}s"
 
 
 def ensure_binary(root: Path, binary_name: str, make_target: str) -> Path:
@@ -48,128 +55,243 @@ def ensure_binary(root: Path, binary_name: str, make_target: str) -> Path:
     return binary
 
 
+def path_has_content(path: Path) -> bool:
+    return path.exists() and path.is_file() and path.stat().st_size > 0
+
+
+def path_is_file(path: Path) -> bool:
+    return path.exists() and path.is_file()
+
+
+def stage_outputs_complete(paths: list[Path]) -> bool:
+    return all(path_is_file(path) for path in paths)
+
+
 def run_indexed_pairs(
     compiled_dir: Union[str, Path],
     out_dir: Union[str, Path],
     percent_match_cutoff: float,
     evalue_cutoff: float,
     threads: int = 1,
+    write_mcl_input: bool = True,
+    numeric_mcl_input: bool = False,
+    write_rbh_output: bool = True,
 ) -> IndexedPairsSummary:
     compiled_dir = Path(compiled_dir)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    use_streamed_mcl_mode = numeric_mcl_input and not write_rbh_output
     root = Path(__file__).resolve().parents[2]
     orth_bin = ensure_binary(root, "indexed_orthologs", "build-indexed-orthologs")
     inpara_bin = ensure_binary(root, "indexed_inparalogs", "build-indexed-inparalogs")
     co_bin = ensure_binary(root, "indexed_coorthologs", "build-indexed-coorthologs")
-    rbh_bin = ensure_binary(root, "indexed_rbh", "build-indexed-rbh")
+    cat_bin = ensure_binary(root, "orthomclx_cat_edges", "build-cat-edges")
+    tab_bin = ensure_binary(root, "orthomclx_write_mcl_tab", "build-write-mcl-tab") if numeric_mcl_input else None
 
     stage_dir = out_dir / "indexed_stages"
     stage_dir.mkdir(parents=True, exist_ok=True)
+    pair_dir = out_dir / ("mcl_parts" if numeric_mcl_input else "pairs")
+    orthologs_file = pair_dir / ("orthologs.123" if numeric_mcl_input else "orthologs.txt")
+    inparalogs_file = pair_dir / ("inparalogs.123" if numeric_mcl_input else "inparalogs.txt")
+    coorthologs_file = pair_dir / ("coorthologs.123" if numeric_mcl_input else "coorthologs.txt")
+    mcl_tab_path = pair_dir / "proteins.mcl.tab" if numeric_mcl_input else None
     cutoff_mant, cutoff_exp = parse_evalue_cutoff(evalue_cutoff)
-
-    print(f"[orthomclx] building orthologs (threads={threads}, pcut={percent_match_cutoff}, ecut={evalue_cutoff})")
-
-    orthologs_raw = run_threaded_ortholog_stage(
-        binary=orth_bin,
-        base_args=[
-            str(compiled_dir / "similarities.bin"),
-            str(compiled_dir / "proteins.tsv"),
-            str(compiled_dir / "taxa.tsv"),
-        ],
-        out_dir=stage_dir / "orthologs",
-        percent_match_cutoff=percent_match_cutoff,
-        cutoff_mant=cutoff_mant,
-        cutoff_exp=cutoff_exp,
-        threads=threads,
-    )
-    ortholog_edges = normalize_raw_orthologs(read_raw_orthologs(orthologs_raw), "ortholog")
-    orthologs_file = out_dir / "pairs" / "orthologs.txt"
-    write_edge_records(orthologs_file, ortholog_edges)
-    print(f"[orthomclx] orthologs complete: {len(ortholog_edges)} edges")
-
-    print(f"[orthomclx] building inparalogs (threads={threads})")
-    inparalogs_raw = run_threaded_inparalog_stage(
-        binary=inpara_bin,
-        base_args=[
-            str(compiled_dir / "similarities.bin"),
-            str(compiled_dir / "proteins.tsv"),
-            str(compiled_dir / "taxa.tsv"),
-        ],
-        orthologs_file=orthologs_file,
-        out_dir=stage_dir / "inparalogs",
-        percent_match_cutoff=percent_match_cutoff,
-        cutoff_mant=cutoff_mant,
-        cutoff_exp=cutoff_exp,
-        threads=threads,
-    )
-    inparalog_edges = normalize_raw_inparalogs(
-        read_raw_inparalogs(inparalogs_raw),
-        {edge.seq_a for edge in ortholog_edges} | {edge.seq_b for edge in ortholog_edges},
-    )
-    inparalogs_file = out_dir / "pairs" / "inparalogs.txt"
-    write_edge_records(inparalogs_file, inparalog_edges)
-    print(f"[orthomclx] inparalogs complete: {len(inparalog_edges)} edges")
-
-    print(f"[orthomclx] building coorthologs (threads={threads})")
-    coorthologs_raw = run_threaded_coortholog_stage(
-        binary=co_bin,
-        base_args=[
-            str(compiled_dir / "similarities.bin"),
-            str(compiled_dir / "proteins.tsv"),
-            str(compiled_dir / "taxa.tsv"),
-        ],
-        orthologs_file=orthologs_file,
-        inparalogs_file=inparalogs_file,
-        out_dir=stage_dir / "coorthologs",
-        percent_match_cutoff=percent_match_cutoff,
-        cutoff_mant=cutoff_mant,
-        cutoff_exp=cutoff_exp,
-        threads=threads,
-    )
-    coortholog_edges = normalize_raw_orthologs(read_raw_orthologs(coorthologs_raw), "coortholog")
-    coorthologs_file = out_dir / "pairs" / "coorthologs.txt"
-    write_edge_records(coorthologs_file, coortholog_edges)
-    print(f"[orthomclx] coorthologs complete: {len(coortholog_edges)} edges")
-
-    rbh_dir = stage_dir / "rbh"
-    rbh_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[orthomclx] building strict 1:1 RBH (threads={threads})")
-    rbh_merged = run_threaded_rbh_stage(
-        binary=rbh_bin,
-        base_args=[
-            str(compiled_dir / "similarities.bin"),
-            str(compiled_dir / "proteins.tsv"),
-            str(compiled_dir / "taxa.tsv"),
-        ],
-        out_dir=rbh_dir,
-        merged_output=stage_dir / "rbh_1to1.merged.txt",
-        percent_match_cutoff=percent_match_cutoff,
-        cutoff_mant=cutoff_mant,
-        cutoff_exp=cutoff_exp,
-        threads=threads,
-    )
+    ortholog_stage_dir = stage_dir / "orthologs"
+    inparalog_stage_dir = stage_dir / "inparalogs"
+    coortholog_stage_dir = stage_dir / "coorthologs"
+    ortholog_summary = ortholog_stage_dir / "orthologs.indexed.summary.tsv"
+    inparalog_summary = inparalog_stage_dir / "inparalogs.indexed.summary.tsv"
+    coortholog_summary = coortholog_stage_dir / "coorthologs.indexed.summary.tsv"
+    orthologs_graph = ortholog_stage_dir / "orthologs.indexed.graph.bin"
+    inparalogs_graph = inparalog_stage_dir / "inparalogs.indexed.graph.bin"
     rbh_file = out_dir / "pairs" / "rbh_1to1.txt"
-    rbh_file.parent.mkdir(parents=True, exist_ok=True)
-    rbh_file.write_text(rbh_merged.read_text())
-    with rbh_file.open() as handle:
-        rbh_count = sum(1 for _ in handle)
-    print(f"[orthomclx] rbh_1to1 complete: {rbh_count} pairs")
-
-    all_edges = sorted(
-        ortholog_edges + inparalog_edges + coortholog_edges,
-        key=lambda edge: (edge.seq_a, edge.seq_b, edge.edge_type),
+    ortholog_done = (
+        stage_outputs_complete([orthologs_file, orthologs_graph])
+        and path_has_content(ortholog_summary)
     )
-    write_mcl_input(out_dir / "mclInput", all_edges)
-    print(f"[orthomclx] mclInput written: {len(all_edges)} weighted edges")
+    if write_rbh_output:
+        ortholog_done = ortholog_done and path_is_file(rbh_file)
+    inparalog_done = (
+        stage_outputs_complete([inparalogs_file, inparalogs_graph])
+        and path_has_content(inparalog_summary)
+    )
+    coortholog_done = path_is_file(coorthologs_file) and path_has_content(coortholog_summary)
+    overlap_full_index = (
+        use_streamed_mcl_mode
+        and bool(os.environ.get("ORTHOMCLX_OVERLAP_FULL_INDEX"))
+        and not inparalog_done
+    )
+    full_index_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+    full_index_future: Optional[concurrent.futures.Future[None]] = None
+
+    stage_start = time.perf_counter()
+    if ortholog_done:
+        print(f"[orthomclx] reusing orthologs from {orthologs_file}")
+    else:
+        build_similarity_indexes(
+            compiled_dir,
+            required=True,
+            threads=threads,
+            mode="ortholog" if use_streamed_mcl_mode else "full",
+        )
+        if overlap_full_index:
+            print("[orthomclx] starting full reusable similarity indexes in background")
+            full_index_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            full_index_future = full_index_executor.submit(
+                build_similarity_indexes,
+                compiled_dir,
+                required=True,
+                threads=threads,
+                mode="full",
+            )
+        print(f"[orthomclx] building orthologs (threads={threads}, pcut={percent_match_cutoff}, ecut={evalue_cutoff})")
+        orthologs_raw = run_threaded_ortholog_stage(
+            binary=orth_bin,
+            base_args=[
+                str(compiled_dir / "similarities.bin"),
+                str(compiled_dir / "proteins.tsv"),
+                str(compiled_dir / "taxa.tsv"),
+            ],
+            out_dir=ortholog_stage_dir,
+            percent_match_cutoff=percent_match_cutoff,
+            cutoff_mant=cutoff_mant,
+            cutoff_exp=cutoff_exp,
+            threads=threads,
+            numeric_output=numeric_mcl_input,
+            skip_rbh_output=not write_rbh_output,
+        )
+        move_file_into_place(orthologs_raw, orthologs_file)
+    ortholog_count = read_summary_count(
+        ortholog_summary,
+        "ortholog_edges",
+        fallback_path=orthologs_file,
+    )
+    protein_count = read_summary_count(
+        ortholog_summary,
+        "proteins",
+        fallback_path=compiled_dir / "proteins.tsv",
+    )
+    print(f"[orthomclx] orthologs complete: {ortholog_count} edges in {format_duration(time.perf_counter() - stage_start)}")
+
+    stage_start = time.perf_counter()
+    if inparalog_done:
+        print(f"[orthomclx] reusing inparalogs from {inparalogs_file}")
+    else:
+        if full_index_future is not None:
+            print("[orthomclx] waiting for background full reusable similarity indexes")
+            try:
+                full_index_future.result()
+            finally:
+                if full_index_executor is not None:
+                    full_index_executor.shutdown(wait=True)
+                    full_index_executor = None
+            print("[orthomclx] background full reusable similarity indexes complete")
+        else:
+            build_similarity_indexes(compiled_dir, required=True, threads=threads, mode="full")
+        print(f"[orthomclx] building inparalogs (threads={threads})")
+        inparalogs_raw = run_threaded_inparalog_stage(
+            binary=inpara_bin,
+            base_args=[
+                str(compiled_dir / "similarities.bin"),
+                str(compiled_dir / "proteins.tsv"),
+                str(compiled_dir / "taxa.tsv"),
+            ],
+            orthologs_file=orthologs_graph,
+            out_dir=inparalog_stage_dir,
+            percent_match_cutoff=percent_match_cutoff,
+            cutoff_mant=cutoff_mant,
+            cutoff_exp=cutoff_exp,
+            threads=threads,
+            numeric_output=numeric_mcl_input,
+        )
+        move_file_into_place(inparalogs_raw, inparalogs_file)
+    inparalog_count = read_summary_count(
+        inparalog_summary,
+        "inparalog_edges",
+        fallback_path=inparalogs_file,
+    )
+    print(f"[orthomclx] inparalogs complete: {inparalog_count} edges in {format_duration(time.perf_counter() - stage_start)}")
+
+    stage_start = time.perf_counter()
+    if coortholog_done:
+        print(f"[orthomclx] reusing coorthologs from {coorthologs_file}")
+    else:
+        build_similarity_indexes(compiled_dir, required=True, threads=threads, mode="full")
+        print(f"[orthomclx] building coorthologs (threads={threads})")
+        coorthologs_raw = run_threaded_coortholog_stage(
+            binary=co_bin,
+            base_args=[
+                str(compiled_dir / "similarities.bin"),
+                str(compiled_dir / "proteins.tsv"),
+                str(compiled_dir / "taxa.tsv"),
+            ],
+            orthologs_file=orthologs_graph,
+            inparalogs_file=inparalogs_graph,
+            out_dir=coortholog_stage_dir,
+            percent_match_cutoff=percent_match_cutoff,
+            cutoff_mant=cutoff_mant,
+            cutoff_exp=cutoff_exp,
+            threads=threads,
+            numeric_output=numeric_mcl_input,
+        )
+        move_file_into_place(coorthologs_raw, coorthologs_file)
+    coortholog_count = read_summary_count(
+        coortholog_summary,
+        "coortholog_edges",
+        fallback_path=coorthologs_file,
+    )
+    print(f"[orthomclx] coorthologs complete: {coortholog_count} edges in {format_duration(time.perf_counter() - stage_start)}")
+
+    print(f"[orthomclx] collecting strict 1:1 RBH from ortholog stage")
+    stage_start = time.perf_counter()
+    if write_rbh_output:
+        if path_has_content(rbh_file):
+            print(f"[orthomclx] reusing strict 1:1 RBH from {rbh_file}")
+        else:
+            move_file_into_place(ortholog_stage_dir / "rbh_1to1.txt", rbh_file)
+    else:
+        print("[orthomclx] strict 1:1 RBH output skipped for streamed MCL mode")
+    rbh_count = read_summary_count(
+        ortholog_summary,
+        "rbh_pairs",
+        fallback_path=rbh_file,
+    )
+    print(f"[orthomclx] rbh_1to1 complete: {rbh_count} pairs in {format_duration(time.perf_counter() - stage_start)}")
+
+    mcl_input_parts = [orthologs_file, inparalogs_file, coorthologs_file]
+    mcl_count = ortholog_count + inparalog_count + coortholog_count
+    mcl_input_path = out_dir / "mclInput"
+    if write_mcl_input:
+        stage_start = time.perf_counter()
+        if path_has_content(mcl_input_path):
+            print(f"[orthomclx] reusing mclInput from {mcl_input_path}")
+        else:
+            concatenate_edge_files(cat_bin, mcl_input_path, mcl_input_parts)
+            print(f"[orthomclx] mclInput written: {mcl_count} weighted edges in {format_duration(time.perf_counter() - stage_start)}")
+    else:
+        print(f"[orthomclx] mclInput will be streamed from {len(mcl_input_parts)} edge parts ({mcl_count} weighted edges)")
+    if numeric_mcl_input:
+        assert tab_bin is not None
+        assert mcl_tab_path is not None
+        stage_start = time.perf_counter()
+        if path_has_content(mcl_tab_path):
+            print(f"[orthomclx] reusing numeric MCL tab from {mcl_tab_path}")
+        else:
+            write_numeric_mcl_tab(tab_bin, compiled_dir / "proteins.tsv", mcl_tab_path)
+            print(f"[orthomclx] numeric MCL tab written: {protein_count} proteins in {format_duration(time.perf_counter() - stage_start)}")
     return IndexedPairsSummary(
-        ortholog_count=len(ortholog_edges),
-        inparalog_count=len(inparalog_edges),
-        coortholog_count=len(coortholog_edges),
+        ortholog_count=ortholog_count,
+        inparalog_count=inparalog_count,
+        coortholog_count=coortholog_count,
         rbh_count=rbh_count,
-        mcl_count=len(all_edges),
+        mcl_count=mcl_count,
         out_dir=out_dir,
+        mcl_input_parts=mcl_input_parts,
+        mcl_input_path=mcl_input_path if write_mcl_input else None,
+        mcl_tab_path=mcl_tab_path,
+        mcl_input_is_numeric=numeric_mcl_input,
+        mcl_numeric_domain_size=protein_count if numeric_mcl_input else None,
     )
 
 
@@ -182,6 +304,8 @@ def run_threaded_ortholog_stage(
     cutoff_mant: float,
     cutoff_exp: int,
     threads: int,
+    numeric_output: bool = False,
+    skip_rbh_output: bool = False,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = (
@@ -189,37 +313,9 @@ def run_threaded_ortholog_stage(
         + base_args
         + [str(out_dir), str(percent_match_cutoff), str(cutoff_mant), str(cutoff_exp)]
     )
-    env = dict(os.environ)
-    env["ORTHOMCLX_THREADS"] = str(max(1, threads))
-    env["ORTHOMCLX_RAW_ONLY"] = "1"
-    subprocess.run(cmd, check=True, env=env)
-    return out_dir / "orthologs.indexed.raw.tsv"
-
-
-def run_threaded_rbh_stage(
-    *,
-    binary: Path,
-    base_args: List[str],
-    out_dir: Path,
-    merged_output: Path,
-    percent_match_cutoff: float,
-    cutoff_mant: float,
-    cutoff_exp: int,
-    threads: int,
-) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = (
-        [str(binary)]
-        + base_args
-        + [str(out_dir), str(percent_match_cutoff), str(cutoff_mant), str(cutoff_exp)]
-    )
-    env = dict(os.environ)
-    env["ORTHOMCLX_THREADS"] = str(max(1, threads))
-    subprocess.run(cmd, check=True, env=env)
-    source = out_dir / "rbh_1to1.txt"
-    merged_output.parent.mkdir(parents=True, exist_ok=True)
-    merged_output.write_text(source.read_text())
-    return merged_output
+    env = threaded_env(threads, numeric_output=numeric_output, skip_rbh_output=skip_rbh_output)
+    run_monitored(cmd, check=True, env=env, label="indexed_orthologs")
+    return out_dir / "orthologs.indexed.txt"
 
 
 def run_threaded_inparalog_stage(
@@ -232,6 +328,7 @@ def run_threaded_inparalog_stage(
     cutoff_mant: float,
     cutoff_exp: int,
     threads: int,
+    numeric_output: bool = False,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = (
@@ -239,11 +336,9 @@ def run_threaded_inparalog_stage(
         + base_args
         + [str(orthologs_file), str(out_dir), str(percent_match_cutoff), str(cutoff_mant), str(cutoff_exp)]
     )
-    env = dict(os.environ)
-    env["ORTHOMCLX_THREADS"] = str(max(1, threads))
-    env["ORTHOMCLX_RAW_ONLY"] = "1"
-    subprocess.run(cmd, check=True, env=env)
-    return out_dir / "inparalogs.indexed.raw.tsv"
+    env = threaded_env(threads, numeric_output=numeric_output)
+    run_monitored(cmd, check=True, env=env, label="indexed_inparalogs")
+    return out_dir / "inparalogs.indexed.txt"
 
 
 def run_threaded_coortholog_stage(
@@ -257,6 +352,7 @@ def run_threaded_coortholog_stage(
     cutoff_mant: float,
     cutoff_exp: int,
     threads: int,
+    numeric_output: bool = False,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     cmd = (
@@ -264,141 +360,44 @@ def run_threaded_coortholog_stage(
         + base_args
         + [str(orthologs_file), str(inparalogs_file), str(out_dir), str(percent_match_cutoff), str(cutoff_mant), str(cutoff_exp)]
     )
-    env = dict(os.environ)
-    env["ORTHOMCLX_THREADS"] = str(max(1, threads))
-    env["ORTHOMCLX_RAW_ONLY"] = "1"
-    subprocess.run(cmd, check=True, env=env)
-    return out_dir / "coorthologs.indexed.raw.tsv"
+    env = threaded_env(threads, numeric_output=numeric_output)
+    run_monitored(cmd, check=True, env=env, label="indexed_coorthologs")
+    return out_dir / "coorthologs.indexed.txt"
 
 
-def read_edge_records(path: Path, edge_type: str) -> list[EdgeRecord]:
-    edges: list[EdgeRecord] = []
-    with path.open() as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line:
-                continue
-            seq_a, seq_b, score = line.split("\t")
-            edges.append(
-                EdgeRecord(
-                    seq_a=seq_a,
-                    seq_b=seq_b,
-                    taxon_a="",
-                    taxon_b="",
-                    unnormalized_score=float(score),
-                    normalized_score=float(score),
-                    edge_type=edge_type,
-                )
-            )
-    return edges
+def move_file_into_place(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    source.replace(target)
 
 
-def read_raw_orthologs(path: Path) -> list[RawOrtholog]:
-    rows: list[RawOrtholog] = []
-    with path.open() as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line:
-                continue
-            seq_a, seq_b, taxon_a, taxon_b, score = line.split("\t")
-            rows.append(
-                RawOrtholog(
-                    seq_a=seq_a,
-                    seq_b=seq_b,
-                    taxon_a=taxon_a,
-                    taxon_b=taxon_b,
-                    unnormalized_score=float(score),
-                )
-            )
-    return rows
+def read_summary_count(summary_path: Path, key: str, fallback_path: Path) -> int:
+    try:
+        with summary_path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) == 2 and fields[0] == key:
+                    return int(fields[1])
+    except FileNotFoundError:
+        pass
+    return count_lines(fallback_path)
 
 
-def read_raw_inparalogs(path: Path) -> list[RawInparalog]:
-    rows: list[RawInparalog] = []
-    with path.open() as handle:
-        for raw_line in handle:
-            line = raw_line.strip()
-            if not line:
-                continue
-            seq_a, seq_b, taxon_id, score = line.split("\t")
-            rows.append(
-                RawInparalog(
-                    seq_a=seq_a,
-                    seq_b=seq_b,
-                    taxon_id=taxon_id,
-                    unnormalized_score=float(score),
-                )
-            )
-    return rows
+def count_lines(path: Path) -> int:
+    count = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(8 * 1024 * 1024)
+            if not chunk:
+                break
+            count += chunk.count(b"\n")
+    return count
 
 
-def normalize_raw_orthologs(rows: list[RawOrtholog], edge_type: str) -> list[EdgeRecord]:
-    deduped: dict[tuple[str, str, str, str], RawOrtholog] = {}
-    for row in rows:
-        key = (row.seq_a, row.seq_b, row.taxon_a, row.taxon_b)
-        existing = deduped.get(key)
-        if existing is None:
-            deduped[key] = row
-        elif abs(existing.unnormalized_score - row.unnormalized_score) > 1e-9:
-            raise ValueError(f"Conflicting raw scores for {key}: {existing.unnormalized_score} vs {row.unnormalized_score}")
-    rows = list(deduped.values())
-    sums: dict[tuple[str, str], list[float]] = {}
-    for row in rows:
-        key = tuple(sorted((row.taxon_a, row.taxon_b)))
-        sums.setdefault(key, []).append(row.unnormalized_score)
-    avgs = {key: sum(values) / len(values) for key, values in sums.items()}
-    edges = [
-        EdgeRecord(
-            seq_a=row.seq_a,
-            seq_b=row.seq_b,
-            taxon_a=row.taxon_a,
-            taxon_b=row.taxon_b,
-            unnormalized_score=row.unnormalized_score,
-            normalized_score=row.unnormalized_score / avgs[tuple(sorted((row.taxon_a, row.taxon_b)))],
-            edge_type=edge_type,
-        )
-        for row in rows
-    ]
-    return sorted(edges, key=lambda edge: (edge.taxon_a, edge.taxon_b, edge.seq_a, edge.seq_b))
+def concatenate_edge_files(binary: Path, target: Path, sources: list[Path]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(binary), "-o", str(target), *[str(source) for source in sources]], check=True)
 
 
-def normalize_raw_inparalogs(rows: list[RawInparalog], ortholog_ids: set[str]) -> list[EdgeRecord]:
-    deduped: dict[tuple[str, str, str], RawInparalog] = {}
-    for row in rows:
-        key = (row.seq_a, row.seq_b, row.taxon_id)
-        existing = deduped.get(key)
-        if existing is None:
-            deduped[key] = row
-        elif abs(existing.unnormalized_score - row.unnormalized_score) > 1e-9:
-            raise ValueError(f"Conflicting raw scores for {key}: {existing.unnormalized_score} vs {row.unnormalized_score}")
-    rows = list(deduped.values())
-    all_scores: dict[str, list[float]] = {}
-    orth_scores: dict[str, list[float]] = {}
-    for row in rows:
-        all_scores.setdefault(row.taxon_id, []).append(row.unnormalized_score)
-        if row.seq_a in ortholog_ids or row.seq_b in ortholog_ids:
-            orth_scores.setdefault(row.taxon_id, []).append(row.unnormalized_score)
-    avgs = {
-        taxon: (sum(orth_scores[taxon]) / len(orth_scores[taxon])) if taxon in orth_scores else (sum(scores) / len(scores))
-        for taxon, scores in all_scores.items()
-    }
-    edges = [
-        EdgeRecord(
-            seq_a=row.seq_a,
-            seq_b=row.seq_b,
-            taxon_a=row.taxon_id,
-            taxon_b=row.taxon_id,
-            unnormalized_score=row.unnormalized_score,
-            normalized_score=row.unnormalized_score / avgs[row.taxon_id],
-            edge_type="inparalog",
-        )
-        for row in rows
-    ]
-    return sorted(edges, key=lambda edge: (edge.taxon_a, edge.seq_a, edge.seq_b))
-
-
-def write_edge_records(path: Path, edges: list[EdgeRecord]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as handle:
-        for edge in edges:
-            handle.write(f"{edge.seq_a}\t{edge.seq_b}\t{format_score(edge.normalized_score)}\n")
+def write_numeric_mcl_tab(binary: Path, source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([str(binary), str(source), str(target)], check=True)
